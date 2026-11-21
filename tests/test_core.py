@@ -13,7 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'vendor')]
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from bone_optimizer.annotation_io import Annotation, load_annotation, region_from_shapes, write_new_json
 from bone_optimizer.core import prepare, optimize
@@ -32,6 +32,28 @@ def annotation(shapes, size=(64,48)):
 
 
 class LogicTests(unittest.TestCase):
+    def test_editable_contours_compact_exact_staircase(self):
+        image = Image.new('1', (1100, 420))
+        ImageDraw.Draw(image).polygon([(8, 11), (1080, 301), (1081, 398), (18, 117), (3, 49)],
+                                      fill=1, outline=1)
+        pixels = np.asarray(image)
+        polygons = editable_polygons(pixels)
+        self.assertEqual(len(polygons), 1)
+        self.assertLess(len(polygons[0]), 550)
+        self.assertTrue(np.array_equal(pixels, region_from_shapes(
+            [make_shape('bone', p) for p in polygons], image.size)))
+
+    def test_short_seams_preserve_holes_and_avoid_cutting_other_components(self):
+        pixels = np.zeros((100, 160), dtype=bool)
+        pixels[15:85, 20:140] = True
+        for x in (34, 65, 94):
+            pixels[35:51, x:x+10] = False
+        pixels[3:9, 25:124] = True
+        polygons = editable_polygons(pixels)
+        self.assertEqual(len(polygons), 3)
+        self.assertTrue(np.array_equal(pixels, region_from_shapes(
+            [make_shape('none_bone', p) for p in polygons], (160, 100))))
+
     def test_thin_inferred_strip_attached_to_main_bone_is_ignored(self):
         source = annotation([box('specimen', 2, 2, 55, 40), box('none_bone', 2, 5, 45, 40)])
         prepared = prepare(source)
