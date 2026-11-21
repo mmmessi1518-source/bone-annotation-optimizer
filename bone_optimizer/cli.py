@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--thin-gap-width', type=int, default=DEFAULT_THIN_GAP_WIDTH,
                         metavar=f'0–{MAX_THIN_GAP_WIDTH}', help='推导细缝的最大原图像素宽度，默认 4，0 关闭')
     parser.add_argument('--mode', choices=['auto', 'bone', 'none_bone', 'explicit'], default='auto')
+    parser.add_argument('--layout', choices=['layered', 'independent'], default='layered',
+                        help='分层训练多边形或逐类独立多边形，默认 layered')
     parser.add_argument('--image-root', type=Path)
     parser.add_argument('--report', type=Path, help='可选汇总报告（不覆盖已有文件）')
     args = parser.parse_args()
@@ -39,7 +41,7 @@ def main():
     for source, target in jobs:
         try:
             written, details = process_file(source, target, args.threshold, args.mode, args.image_root,
-                                            thin_gap_width=args.thin_gap_width)
+                                            thin_gap_width=args.thin_gap_width, layout=args.layout)
             report = {'input': str(source), 'output': str(written), 'status': 'success', **details}
         except Exception as exc:
             report = {'input': str(source), 'status': 'error', 'error': str(exc)}

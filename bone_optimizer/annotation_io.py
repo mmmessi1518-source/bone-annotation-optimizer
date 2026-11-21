@@ -160,6 +160,30 @@ def region_from_shapes(shapes, size):
     return np.asarray(raster, dtype=bool)
 
 
+LAYERED_FORMAT = 'labelme-ordered-polygons'
+
+
+def render_ordered(shapes, size):
+    """Match Labelme shapes_to_label: each later shape overwrites earlier pixels."""
+    raster = Image.new('L', size, 0)
+    draw = ImageDraw.Draw(raster)
+    values = {name: value for value, name in NAMES.items()}
+    for shape in shapes:
+        label = shape['label']
+        if label not in values:
+            raise ValueError(f'分层文件中的标签 {label} 没有训练类别编号。')
+        value = values[label]
+        if (shape.get('shape_type') or 'polygon') == 'polygon':
+            xy = [tuple(p) for p in shape['points']]
+            if len(xy) < 3:
+                raise ValueError('多边形至少需要 3 个节点。')
+            draw.polygon(xy, outline=value, fill=value)
+        else:
+            region = region_from_shapes([shape], size)
+            raster.paste(value, (0, 0, *size), Image.fromarray(region))
+    return np.asarray(raster)
+
+
 def assert_source_unchanged(annotation):
     if hashlib.sha256(annotation.path.read_bytes()).hexdigest() != annotation.digest:
         raise ValueError('原 JSON 在处理期间被修改，请重新导入后再导出。')
@@ -183,18 +207,21 @@ def write_new_json(document, destination: Path, source: Path):
         json.loads(temporary.read_text('utf-8'))
         # On Windows rename fails when the destination exists. Do not reserve
         # an empty JSON: a crash must never leave a partial annotation behind.
-        base, number = destination, 1
-        while True:
-            try:
-                if os.name == 'nt':
-                    os.rename(temporary, destination)
-                else:
-                    os.link(temporary, destination)
-                break
-            except FileExistsError:
-                number += 1
-                destination = base.with_name(f'{base.stem}__{number}{base.suffix}')
+        return publish_new(temporary, destination)
     finally:
         if temporary:
             temporary.unlink(missing_ok=True)
-    return destination
+
+
+def publish_new(temporary, destination):
+    base, number = destination, 1
+    while True:
+        try:
+            if os.name == 'nt':
+                os.rename(temporary, destination)
+            else:
+                os.link(temporary, destination)
+            return destination
+        except FileExistsError:
+            number += 1
+            destination = base.with_name(f'{base.stem}__{number}{base.suffix}')

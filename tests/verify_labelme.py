@@ -19,7 +19,7 @@ from labelme.utils.shape import shapes_to_label
 from bone_optimizer.annotation_io import load_annotation
 from bone_optimizer.core import prepare, optimize
 from bone_optimizer.vectorize import make_shape
-from bone_optimizer.service import process_file
+from bone_optimizer.service import export_training_mask, process_file
 
 
 def main():
@@ -54,7 +54,18 @@ def main():
         reopened = MainWindow(config_file=config,file_or_dir=str(edited))
         saved_bone = next(s for s in reopened._canvas_widgets.canvas.shapes if s.label=='bone')
         assert saved_bone.points[0] == bone.points[0]
-        process_file(edited,root/'reoptimized.json',threshold=0)
+        edited_labels = read_label_file(str(edited))
+        actual, _ = shapes_to_label(expected.shape, edited_labels.shapes,
+                                    {'background': 0, 'bone': 1, 'none_bone': 2, 'ignore': 255})
+        assert not np.array_equal(expected, actual)
+        saved, _ = process_file(edited,root/'reoptimized.json',threshold=0)
+        reimported, _ = shapes_to_label(expected.shape, read_label_file(str(saved)).shapes,
+                                        {'background': 0, 'bone': 1, 'none_bone': 2, 'ignore': 255})
+        assert np.array_equal(actual, reimported)
+        png = export_training_mask(edited, root/'training')
+        with Image.open(png) as image:
+            assert image.mode == 'L' and np.array_equal(np.asarray(image), actual)
+        assert export_training_mask(edited, root/'training') != png
         window.hide(); reopened.hide()
     print('Labelme open / editable vertices / save / reopen / reimport: PASS')
 

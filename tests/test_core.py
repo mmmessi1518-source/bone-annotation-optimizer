@@ -78,9 +78,45 @@ class LogicTests(unittest.TestCase):
         self.assertEqual(explicit.mask[3, 20], 1)
         self.assertEqual(explicit.report['thin_gaps_to_ignore']['pixels'], 0)
         inferred = optimize(prepare(annotation([specimen, nonbone])), 0)
-        document, _ = export_document(inferred, Path('out.json'))
+        document, _ = export_document(inferred, Path('out.json'), layout='independent')
         reopened = annotation(document['shapes'])
         self.assertTrue(np.array_equal(optimize(prepare(reopened), 0).mask, inferred.mask))
+
+    def test_layered_training_has_one_background_and_preserves_nested_holes(self):
+        from bone_optimizer.annotation_io import render_ordered
+        shapes = [box('specimen', 3, 2, 61, 44), box('bone', 10, 8, 51, 37),
+                  box('ignore', 16, 12, 19, 16), box('ignore', 27, 19, 31, 24)]
+        a = annotation(shapes)
+        reference = optimize(prepare(a), 0, thin_gap_width=0)
+        document, report = export_document(reference, Path('out.json'))
+        self.assertEqual(report['vertices_by_label']['background'], 4)
+        self.assertLessEqual(report['output_vertices'], 20)
+        self.assertTrue(np.array_equal(render_ordered(document['shapes'], a.size), reference.mask))
+        a.document = document
+        changed = box('background', 20, 26, 24, 29)
+        a.document['shapes'].append(changed)
+        expected = reference.mask.copy()
+        expected[26:30, 20:25] = 0
+        reopened = optimize(prepare(a), 0)
+        self.assertTrue(np.array_equal(reopened.mask, expected))
+        for layout in ('layered', 'independent'):
+            converted, _ = export_document(reopened, Path('out.json'), layout=layout)
+            check = annotation(converted['shapes'])
+            check.document = converted
+            self.assertTrue(np.array_equal(optimize(prepare(check), 0).mask, expected))
+        a.document['shapes'] = a.document['shapes'][:1]
+        self.assertFalse(optimize(prepare(a), 0).mask.any())
+
+    def test_layered_export_interlocking_classes_and_multiple_specimens(self):
+        from bone_optimizer.annotation_io import NAMES, render_ordered
+        rng = np.random.default_rng(832)
+        for _ in range(5):
+            a = annotation([box('specimen', 0, 0, 63, 47), box('bone', 3, 3, 30, 30)])
+            result = optimize(prepare(a), 0)
+            result.mask[:] = rng.choice(list(NAMES), result.mask.shape)
+            result.prepared.specimen = result.mask != 0
+            doc, _ = export_document(result, Path('out.json'))
+            self.assertTrue(np.array_equal(render_ordered(doc['shapes'], a.size), result.mask))
 
     def test_cli_help_on_english_windows_encoding(self):
         environment = {**os.environ, 'PYTHONIOENCODING': 'cp1252'}

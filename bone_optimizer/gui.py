@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import (
 from . import __version__
 from .annotation_io import load_annotation, COLORS
 from .core import prepare, optimize, MODE_NAMES
-from .service import plan_files, export_result, process_file
+from .service import plan_files, export_training_mask, process_file
 from .launchers import find_labelme_launcher, labelme_command
 from .thin_gaps import DEFAULT_THIN_GAP_WIDTH, MAX_THIN_GAP_WIDTH
 
@@ -242,8 +242,18 @@ class MainWindow(QMainWindow):
         self.output.setToolTip('保留输入子目录；已有同名文件时另存 __2、__3，不覆盖。')
         self.output_button = QPushButton('选择优化版文件夹…')
         self.output_button.clicked.connect(self.choose_output)
+        self.export_layout = QComboBox()
+        self.export_layout.addItem('U-Net 训练用（分层多边形）', 'layered')
+        self.export_layout.addItem('逐类独立多边形', 'independent')
+        self.export_layout.setToolTip('分层格式按 JSON 中的先后顺序叠加，后画图形覆盖先画图形。训练时按相同顺序合成类别图。')
+        self.export_layout.setCurrentIndex(max(0, self.export_layout.findData(self.settings.value('export_layout', 'layered'))))
+        self.export_layout.currentIndexChanged.connect(lambda: self.settings.setValue('export_layout', self.export_layout.currentData()))
+        out_layout.addWidget(self.export_layout)
         out_layout.addWidget(self.output)
         out_layout.addWidget(self.output_button)
+        self.mask_button = QPushButton('从优化 JSON 生成训练 PNG…')
+        self.mask_button.clicked.connect(self.choose_training_mask)
+        out_layout.addWidget(self.mask_button)
         self.image_root = QLineEdit(str(self.settings.value('images', '')))
         self.image_button = QPushButton('照片目录（引用失效时查找）…')
         self.image_button.clicked.connect(self.choose_images)
@@ -339,7 +349,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage('就绪 · 输出全部为 Polygon；照片分辨率保持不变')
         self.controls = [self.add_files_button, self.add_folder_button, self.file_list,
                          self.select_all, self.clear_button, self.mode, self.threshold, self.thin_gap_width,
-                         self.output, self.output_button, self.image_root, self.image_button,
+                         self.export_layout, self.output, self.output_button, self.mask_button, self.image_root, self.image_button,
                          self.view_mode, self.full_resolution, self.refresh_button, self.export_one, self.export_batch] + list(self.layers.values())
 
     def busy(self):
@@ -545,6 +555,7 @@ class MainWindow(QMainWindow):
             return
         threshold, mode, images = self.threshold.value(), self.mode.currentData(), self.image_root.text().strip() or None
         thin_gap_width = self.thin_gap_width.value()
+        layout = self.export_layout.currentData()
         # The preview pixmap stays visible. Release its large working arrays
         # before loading a fresh source for export.
         self.prepared = self.result = None
@@ -555,7 +566,7 @@ class MainWindow(QMainWindow):
                     break
                 try:
                     path, report = process_file(source, destination, threshold, mode, images,
-                                                thin_gap_width=thin_gap_width)
+                                                thin_gap_width=thin_gap_width, layout=layout)
                     record = {'ok': True, 'input': str(source), 'output': str(path), 'report': report}
                 except MemoryError:
                     record = {'ok': False, 'input': str(source), 'error': _MEMORY_ERROR}
@@ -590,7 +601,22 @@ class MainWindow(QMainWindow):
             last = good[-1]['report']
             self.details.appendPlainText(f"最近文件：{last['output_shapes']} 个可编辑图形，处理耗时 {last['total_seconds']:.2f} 秒。")
             self.details.appendPlainText(f"推导细缝转 ignore：{last['thin_gaps_to_ignore']['pixels']:,} 像素。")
-        self.details.appendPlainText('背景等有孔区域会拆成多个同标签多边形；分区接缝不是新的组织边界。')
+            self.details.appendPlainText(f"可编辑顶点共 {last['output_vertices']:,} 个。")
+            if last['layout'] == 'layered':
+                self.details.appendPlainText('训练时按图形列表顺序填色，后面的类别覆盖前面的类别。')
+
+    def choose_training_mask(self):
+        start = str(self.last_output or self.output.text())
+        source, _ = QFileDialog.getOpenFileName(self, '选择最后保存的优化 JSON', start, 'Labelme JSON (*.json)')
+        if not source:
+            return
+        directory = QFileDialog.getExistingDirectory(self, '选择训练 PNG 保存目录',
+                                                     str(self.settings.value('training_masks', Path(source).parent.as_posix())))
+        if directory:
+            self.settings.setValue('training_masks', directory)
+            image_root = self.image_root.text().strip() or None
+            self.run_work(lambda progress: export_training_mask(source, directory, image_root),
+                          lambda path: self.details.appendPlainText(f'已生成单通道训练掩膜：{path}'))
 
     def open_labelme(self):
         if not self.last_output:

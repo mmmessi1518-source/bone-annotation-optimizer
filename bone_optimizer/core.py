@@ -7,7 +7,7 @@ import time
 import cv2
 import numpy as np
 
-from .annotation_io import Annotation, LABELS, NAMES, region_from_shapes
+from .annotation_io import Annotation, LABELS, NAMES, LAYERED_FORMAT, region_from_shapes, render_ordered
 from .thin_gaps import DEFAULT_THIN_GAP_WIDTH, MAX_THIN_GAP_WIDTH, thin_gap_roi
 
 cv2.setNumThreads(2)
@@ -45,14 +45,22 @@ def prepare(annotation: Annotation, mode='auto') -> Prepared:
     unknown = set(counts) - LABELS
     if unknown:
         raise ValueError(f'发现未知标签 {sorted(map(str, unknown))}；请使用 bone、none_bone、specimen、background、ignore。')
-    regions = {label: region_from_shapes([s for s in shapes if s['label'] == label], annotation.size)
-               for label in LABELS}
-    original = np.full((annotation.size[1], annotation.size[0]), 254, dtype=np.uint8)
-    original[regions['specimen']] = 3
-    for value, name in NAMES.items():
-        original[regions[name]] = value
+    layered = (annotation.document.get('bone_optimizer') or {}).get('format') == LAYERED_FORMAT
+    if layered:
+        original = render_ordered(shapes, annotation.size)
+        regions = {name: original == value for value, name in NAMES.items()}
+        regions['specimen'] = original != 0
+        if mode == 'auto':
+            mode = 'explicit'
+    else:
+        regions = {label: region_from_shapes([s for s in shapes if s['label'] == label], annotation.size)
+                   for label in LABELS}
+        original = np.full((annotation.size[1], annotation.size[0]), 254, dtype=np.uint8)
+        original[regions['specimen']] = 3
+        for value, name in NAMES.items():
+            original[regions[name]] = value
     specimen = regions['specimen']
-    if not specimen.any():
+    if not layered and not specimen.any():
         raise ValueError('缺少有效 specimen 外轮廓，请先画出整个样品。')
     bone, nonbone = regions['bone'] & specimen, regions['none_bone'] & specimen
     ignore = regions['ignore'] & specimen
@@ -142,6 +150,8 @@ def prepare(annotation: Annotation, mode='auto') -> Prepared:
     offset = 0
     for value in (1, 2):
         positive = local == value
+        if not positive.any():
+            continue
         count, labels, stats, _ = cv2.connectedComponentsWithStats(positive.view(np.uint8), connectivity=8)
         np.add(labels, offset, out=labels, where=positive)
         np.copyto(component_ids, labels, where=positive)

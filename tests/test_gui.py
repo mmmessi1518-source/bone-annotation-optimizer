@@ -85,6 +85,16 @@ class GuiTests(unittest.TestCase):
         saved = json.loads((self.root/'优化版/sample.json').read_text('utf-8'))
         self.assertEqual(saved['bone_optimizer']['report']['thin_gap_width_original_pixels'], 2)
         self.assertTrue(self.window.open_button.isEnabled())
+        self.assertEqual(saved['bone_optimizer']['report']['layout'], 'layered')
+        with patch('bone_optimizer.gui.QFileDialog.getOpenFileName',
+                   return_value=(str(self.root/'优化版/sample.json'), '')), patch(
+                'bone_optimizer.gui.QFileDialog.getExistingDirectory', return_value=str(self.root/'training')):
+            self.window.mask_button.click()
+            self.wait()
+        with Image.open(self.root/'training/photo.png') as mask:
+            self.assertEqual(mask.mode, 'L')
+            self.assertEqual(mask.getpixel((11, 11)), 2)
+            self.assertEqual(mask.getpixel((0, 0)), 0)
         self.assertEqual(self.source.read_text('utf-8')[0], '{')
 
     def test_frozen_launcher_does_not_execute_optimizer_as_python(self):

@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from . import __version__
-from .annotation_io import NAMES, region_from_shapes
+from .annotation_io import NAMES, LAYERED_FORMAT, region_from_shapes, render_ordered
 from .compact_contour import compact_exact, draw_polygon as _draw, draw_polygons
 
 MAX_SHAPES = 6000
@@ -202,26 +202,159 @@ def editable_polygons(pixels, *, adaptive=True):
     ]
 
 
-def export_document(result, destination: Path):
+def outline_polygons(pixels, hints=()):
+    """Exterior of every component, including islands inside holes.
+
+    Covered holes are painted later by the ordered exporter. A hint is an
+    alternative parameterization only if its entire filled outline is exact.
+    """
+    by_bounds = defaultdict(list)
+    for points in hints:
+        coords = np.asarray(points, dtype=np.float64)
+        key = cv2.boundingRect(coords.astype(np.int32))
+        by_bounds[key].append(coords)
+    contours, hierarchy = _find_contours(pixels)
+    if hierarchy is None:
+        return []
+    output = []
+    for contour, node in zip(contours, hierarchy[0]):
+        if len(output) > MAX_SHAPES:
+            raise ValueError('轮廓数量超过安全导出上限，请复核小区域设置。')
+        if node[3] >= 0:
+            continue
+        if cv2.contourArea(contour) == 0:
+            output.extend(_thin_polygons(contour))
+            continue
+        points = compact_exact(contour)
+        x, y, w, h = cv2.boundingRect(contour)
+        offset = np.array([x, y])
+        target = None
+        for hint in by_bounds.get((x, y, w, h), ()):
+            if len(hint) >= len(points):
+                continue
+            if target is None:
+                target = _draw(contour.reshape(-1, 2) - offset, (w, h))
+            # Pillow truncates global floating coordinates before filling.
+            if np.array_equal(_draw(hint.astype(np.int32) - offset, (w, h)), target):
+                points = hint.tolist()
+        output.append(points)
+    return output
+
+
+def _cost(shapes):
+    return sum(len(s['points']) for s in shapes), len(shapes)
+
+
+def _ordered_shapes(result):
+    """Try nested exteriors and both choices of specimen underpaint.
+
+    Every candidate is read back using Labelme's painter order. Only verified
+    candidates compete on total vertices, with shape count as the tie breaker.
+    """
+    annotation = result.prepared.annotation
+    size = annotation.size
+    mask = result.mask
+    width, height = size
+    frame = make_shape('background', [[0, 0], [width-1, 0], [width-1, height-1], [0, height-1]])
+    hints = defaultdict(list)
+    for shape in annotation.document['shapes']:
+        if (shape.get('shape_type') or 'polygon') == 'polygon':
+            hints[shape['label']].append(shape['points'])
+    outlines = {
+        label: [make_shape(label, p) for p in outline_polygons(mask == value, hints[label])]
+        for value, label in NAMES.items()
+    }
+
+    def bounds_area(shape):
+        points = np.asarray(shape['points'], dtype=np.float32)
+        _, _, w, h = cv2.boundingRect(points)
+        return w*h, abs(cv2.contourArea(points))
+
+    best = None
+
+    def consider(shapes):
+        nonlocal best
+        vertices, count = _cost(shapes)
+        if vertices > MAX_VERTICES or count > MAX_SHAPES:
+            return
+        if best is not None and (vertices, count) >= _cost(best):
+            return
+        if np.array_equal(render_ordered(shapes, size), mask):
+            best = shapes
+
+    # In a nested component an island is smaller than its enclosing exterior.
+    # Painting the islands preserves holes without cutting the enclosing shape.
+    nested = sorted((s for layer in outlines.values() for s in layer), key=bounds_area, reverse=True)
+    while nested and nested[0]['label'] == 'background':
+        nested.pop(0)
+    consider([frame, *nested])
+    if (annotation.document.get('bone_optimizer') or {}).get('format') == LAYERED_FORMAT:
+        existing = annotation.document['shapes']
+        if (existing and existing[0] == frame and all(s.get('shape_type') == 'polygon' for s in existing)):
+            consider(existing)
+
+    # A hole in the top ignore layer can contain any training class. Paint
+    # the actual pixels inside it back as islands, without slicing the ring.
+    top = outlines['ignore'].copy()
+    extra = region_from_shapes(top, size) & (mask != 255)
+    if extra.any():
+        x, y, w, h = cv2.boundingRect(extra.view(np.uint8))
+        local = mask[y:y+h, x:x+w]
+        excess = extra[y:y+h, x:x+w]
+        for value, label in NAMES.items():
+            if value == 255:
+                continue
+            island = excess & (local == value)
+            for points in editable_polygons(island):
+                top.append(make_shape(label, (np.asarray(points) + [x, y]).tolist()))
+    del extra
+    specimen = result.prepared.specimen
+    silhouette = outline_polygons(specimen, hints['specimen'] + hints['bone'] + hints['none_bone'])
+    for base, overlay in (('bone', 'none_bone'), ('none_bone', 'bone')):
+        bottom = [frame] + [make_shape(base, p) for p in silhouette]
+        # Each choice restores the same upper layers, including nested islands.
+        consider(bottom + outlines[overlay] + top)
+        # Source geometry may continue underneath the ignore layer. It is
+        # accepted only if the final ordered pixels match the reference.
+        if hints[overlay]:
+            consider(bottom + [make_shape(overlay, p) for p in hints[overlay]] + top)
+    if best is not None:
+        return best
+    # Difficult digital contours may fail both compact compositions. Keep
+    # the single background even on this route and verify the final class map.
+    shapes = [frame]
+    for value in (1, 2, 255):
+        shapes.extend(_independent_shapes(mask == value, NAMES[value], size))
+    if not np.array_equal(render_ordered(shapes, size), mask):
+        raise ValueError('分层多边形逐像素回读失败，已停止导出。')
+    return shapes
+
+
+def _independent_shapes(pixels, label, size):
+    for adaptive in (True, False):
+        generated = [make_shape(label, p) for p in editable_polygons(pixels, adaptive=adaptive)]
+        if np.array_equal(region_from_shapes(generated, size), pixels):
+            return generated
+    raise ValueError(f'{label} 多边形回读校验失败，已停止导出以保护标注。')
+
+
+def export_document(result, destination: Path, *, layout='layered'):
     start = time.perf_counter()
     annotation = result.prepared.annotation
     document = deepcopy(annotation.document)
     # Preserve the user-authored specimen helper, but do not retain stale class
     # polygons, masks, or per-shape generated_by filters from earlier tools.
     specimen_shapes = [s for s in document['shapes'] if s['label'] == 'specimen']
-    if any(s.get('shape_type') != 'polygon' for s in specimen_shapes):
-        specimen_shapes = [make_shape('specimen', p) for p in editable_polygons(result.prepared.specimen)]
-    shapes = specimen_shapes
-    for value, label in NAMES.items():
-        pixels = result.mask == value
-        generated = [make_shape(label, p) for p in editable_polygons(pixels)]
-        # Check each label in isolation: a later shape of a different label
-        # must not hide an overlap or missing pixel.
-        if not np.array_equal(region_from_shapes(generated, annotation.size), pixels):
-            generated = [make_shape(label, p) for p in editable_polygons(pixels, adaptive=False)]
-            if not np.array_equal(region_from_shapes(generated, annotation.size), pixels):
-                raise ValueError(f'{label} 多边形回读校验失败，已停止导出以保护标注。')
-        shapes.extend(generated)
+    if layout == 'layered':
+        shapes = _ordered_shapes(result)
+    elif layout == 'independent':
+        shapes = specimen_shapes
+        if not shapes or any(s.get('shape_type') != 'polygon' for s in shapes):
+            shapes = _independent_shapes(result.prepared.specimen, 'specimen', annotation.size)
+        for value, label in NAMES.items():
+            shapes.extend(_independent_shapes(result.mask == value, label, annotation.size))
+    else:
+        raise ValueError('未知导出格式。')
     if len(shapes) > MAX_SHAPES or sum(len(s['points']) for s in shapes) > MAX_VERTICES:
         raise ValueError('输出图形复杂度过高，请检查原稿或增大小区域阈值。')
     document['shapes'] = shapes
@@ -239,10 +372,15 @@ def export_document(result, destination: Path):
               'output_vertices': sum(len(s['points']) for s in shapes),
               'roundtrip_pixel_differences': 0,
               'vectorize_and_validate_seconds': round(time.perf_counter()-start, 3)}
+    report['layout'] = layout
+    report['vertices_by_label'] = {
+        label: sum(len(s['points']) for s in shapes if s['label'] == label)
+        for label in (*NAMES.values(), 'specimen')
+    }
     document['bone_optimizer'] = {
         'version': __version__, 'created_at': datetime.now(timezone.utc).isoformat(),
         'source_sha256': annotation.digest, 'source_name': annotation.path.name,
-        'format': 'editable-polygons', 'report': report,
+        'format': LAYERED_FORMAT if layout == 'layered' else 'editable-polygons', 'report': report,
     }
     return document, report
 
