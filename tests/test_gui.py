@@ -27,10 +27,9 @@ class GuiTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name).resolve()
-        self.prior_format = QSettings.defaultFormat()
-        QSettings.setDefaultFormat(QSettings.IniFormat)
-        QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(self.root))
-        self.window = MainWindow()
+        settings = QSettings(str(self.root / 'optimizer.ini'), QSettings.IniFormat)
+        with patch('bone_optimizer.gui.QSettings', return_value=settings):
+            self.window = MainWindow()
         self.errors = []
         self.window.show_error = self.errors.append
         self.window.show()
@@ -49,7 +48,6 @@ class GuiTests(unittest.TestCase):
         self.wait()
         self.window.close()
         self.app.processEvents()
-        QSettings.setDefaultFormat(self.prior_format)
         self.temp.cleanup()
 
     def wait(self):
