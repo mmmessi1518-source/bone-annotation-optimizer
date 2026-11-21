@@ -20,6 +20,7 @@ class Prepared:
     annotation: Annotation
     base: np.ndarray
     specimen: np.ndarray
+    component_region: tuple[slice, slice]
     components: np.ndarray
     areas: np.ndarray
     classes: np.ndarray
@@ -86,11 +87,14 @@ def prepare(annotation: Annotation, mode='auto') -> Prepared:
                     '以免覆盖手动修改。'
                 )
             checked_existing_complement = True
-    conflicts, gaps = np.zeros_like(specimen), np.zeros_like(specimen)
+    overlap_pixels = gap_pixels = 0
     if mode == 'explicit':
         conflicts = bone & nonbone & ~ignore
         gaps = specimen & ~(bone | nonbone | ignore)
+        overlap_pixels = int(np.count_nonzero(conflicts))
+        gap_pixels = int(np.count_nonzero(gaps))
         ignore |= conflicts | gaps
+        del conflicts, gaps
     elif mode == 'bone':
         nonbone = specimen & ~bone
     else:
@@ -116,28 +120,38 @@ def prepare(annotation: Annotation, mode='auto') -> Prepared:
                                        specimen & ~regions[NAMES[other]] & ~ignore)):
                 inferred_class = value
                 break
-    component_ids = np.zeros(base.shape, dtype=np.int32)
-    area_parts, class_parts = [np.array([0], dtype=np.int64)], [np.array([0], dtype=np.uint8)]
-    offset = 0
-    for value in (1, 2):
-        count, labels, stats, _ = cv2.connectedComponentsWithStats((base == value).astype(np.uint8), connectivity=8)
-        positive = labels > 0
-        component_ids[positive] = labels[positive] + offset
-        area_parts.append(stats[1:, cv2.CC_STAT_AREA].astype(np.int64))
-        class_parts.append(np.full(count-1, value, dtype=np.uint8))
-        offset += count-1
     warnings = list(annotation.warnings)
     if checked_existing_complement:
         warnings.append('现有另一类组织与相减结果逐像素一致，已核对并允许按所选模式重新计算。')
-    if conflicts.any() or gaps.any():
+    if overlap_pixels or gap_pixels:
         warnings.append('两类显式标注中存在交叠或未覆盖位置，已转 ignore；请查看改动高亮。')
     report = {'mode': mode, 'mode_description': MODE_NAMES[mode], 'input_shape_counts': dict(counts),
               'checked_existing_complement': checked_existing_complement,
               'clipped_tissue_pixels': int(((regions['bone'] | regions['none_bone']) & ~specimen).sum()),
-              'overlap_to_ignore_pixels': int(conflicts.sum()), 'gap_to_ignore_pixels': int(gaps.sum()),
+              'overlap_to_ignore_pixels': overlap_pixels, 'gap_to_ignore_pixels': gap_pixels,
               'outside_ignore_to_background_pixels': int((regions['ignore'] & ~specimen).sum()),
-              'warnings': warnings, 'prepare_seconds': round(time.perf_counter()-start, 3)}
-    return Prepared(annotation, base, specimen, component_ids, np.concatenate(area_parts), np.concatenate(class_parts), original, inferred_class, report)
+              'warnings': warnings}
+    del regions, bone, nonbone, ignore
+    # Outside the specimen all pixels are background, so cropping the component
+    # calculation does not cut or join any tissue component.
+    x, y, width, height = cv2.boundingRect(specimen.view(np.uint8))
+    component_region = np.s_[y:y+height, x:x+width]
+    local = base[component_region]
+    component_ids = np.zeros(local.shape, dtype=np.int32)
+    area_parts, class_parts = [np.array([0], dtype=np.int64)], [np.array([0], dtype=np.uint8)]
+    offset = 0
+    for value in (1, 2):
+        positive = local == value
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(positive.view(np.uint8), connectivity=8)
+        np.add(labels, offset, out=labels, where=positive)
+        np.copyto(component_ids, labels, where=positive)
+        area_parts.append(stats[1:, cv2.CC_STAT_AREA].astype(np.int64))
+        class_parts.append(np.full(count-1, value, dtype=np.uint8))
+        offset += count-1
+        del labels, positive
+    report['prepare_seconds'] = round(time.perf_counter()-start, 3)
+    return Prepared(annotation, base, specimen, component_region, component_ids, np.concatenate(area_parts),
+                    np.concatenate(class_parts), original, inferred_class, report)
 
 
 def optimize(prepared: Prepared, threshold=100, *, thin_gap_width=DEFAULT_THIN_GAP_WIDTH) -> Result:
@@ -148,7 +162,7 @@ def optimize(prepared: Prepared, threshold=100, *, thin_gap_width=DEFAULT_THIN_G
         raise ValueError(f'细缝宽度须为 0 至 {MAX_THIN_GAP_WIDTH} 的整数；0 表示关闭。')
     small = (prepared.areas > 0) & (prepared.areas <= threshold)
     mask = prepared.base.copy()
-    mask[small[prepared.components]] = 255
+    mask[prepared.component_region][small[prepared.components]] = 255
     changed = {NAMES[v]: {'components': int(np.count_nonzero(small & (prepared.classes == v))),
                          'pixels': int(prepared.areas[small & (prepared.classes == v)].sum())}
                for v in (1, 2)}

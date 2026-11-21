@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 import tempfile
+from threading import Lock
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
@@ -16,7 +17,9 @@ from PIL import Image, ImageDraw, ImageOps
 NAMES = {0: 'background', 1: 'bone', 2: 'none_bone', 255: 'ignore'}
 COLORS = {0: (180, 160, 50), 1: (224, 66, 73), 2: (40, 174, 100), 255: (70, 110, 240)}
 LABELS = set(NAMES.values()) | {'specimen'}
-MAX_PIXELS = 80_000_000
+MAX_PIXELS = 250_000_000
+MAX_IMAGE_SIDE = 32767
+_IMAGE_OPEN_LOCK = Lock()
 
 
 @dataclass
@@ -57,6 +60,41 @@ def locate_image(source: Path, image_ref: str, image_root: Path | None = None):
     return None, False
 
 
+def _validate_size(width, height):
+    if not all(type(n) is int and n > 0 for n in (width, height)):
+        raise ValueError('图像宽高必须是正整数。')
+    pixels = width * height
+    if pixels > MAX_PIXELS or max(width, height) > MAX_IMAGE_SIDE:
+        raise ValueError(
+            f'图像为 {width} × {height}（{pixels:,} 像素），超过处理上限：'
+            f'{MAX_PIXELS:,} 像素，每边最多 {MAX_IMAGE_SIDE:,} 像素。'
+        )
+
+
+def _load_photo(source, expected_size, *, apply_orientation):
+    # Pillow has a process-wide header check. Raise it only for this open and
+    # validate the actual header before loading any image pixels.
+    with _IMAGE_OPEN_LOCK:
+        previous_limit = Image.MAX_IMAGE_PIXELS
+        try:
+            Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+            original = Image.open(source)
+        except Image.DecompressionBombError as exc:
+            raise ValueError(f'实际照片尺寸超过 {MAX_PIXELS:,} 像素处理上限。') from exc
+        finally:
+            Image.MAX_IMAGE_PIXELS = previous_limit
+    with original:
+        _validate_size(*original.size)
+        orientation = original.getexif().get(274, 1) if apply_orientation else 1
+        size = original.size[::-1] if orientation in (5, 6, 7, 8) else original.size
+        if size != expected_size:
+            raise ValueError(f'照片尺寸 {size} 与 JSON 尺寸 {expected_size} 不符。')
+        if orientation in (2, 3, 4, 5, 6, 7, 8):
+            ImageOps.exif_transpose(original, in_place=True)
+        original.load()
+        return original if original.mode == 'RGB' else original.convert('RGB')
+
+
 def load_annotation(path: Path, image_root: Path | None = None):
     path = path.resolve()
     raw = path.read_bytes()
@@ -64,25 +102,21 @@ def load_annotation(path: Path, image_root: Path | None = None):
     if not isinstance(document, dict) or not isinstance(document.get('shapes'), list):
         raise ValueError('文件不是 Labelme 标注 JSON（缺少 shapes）。')
     width, height = document.get('imageWidth'), document.get('imageHeight')
-    if not all(isinstance(n, int) and n > 0 for n in (width, height)) or width * height > MAX_PIXELS:
-        raise ValueError('图像尺寸无效，或超过本工具的 8000 万像素处理上限。')
+    _validate_size(width, height)
     image_path, repaired = locate_image(path, str(document.get('imagePath') or ''), image_root)
     warnings = []
     embedded = bool(document.get('imageData'))
     if embedded:
         # Labelme gives embedded imageData precedence over the external file.
-        with Image.open(BytesIO(base64.b64decode(document['imageData'], validate=True))) as original:
-            image = original.convert('RGB')
+        image = _load_photo(BytesIO(base64.b64decode(document['imageData'], validate=True)),
+                            (width, height), apply_orientation=False)
         warnings.append('使用 JSON 内嵌照片；导出会保留内嵌照片。')
     elif image_path:
-        with Image.open(image_path) as original:
-            image = ImageOps.exif_transpose(original).convert('RGB')
+        image = _load_photo(image_path, (width, height), apply_orientation=True)
         if repaired:
             warnings.append('原照片引用已失效；已唯一定位照片，导出时修正引用，原稿不变。')
     else:
         raise ValueError('找不到对应照片。请设置「照片目录」，或在 Labelme 中重新保存正确的图片引用。')
-    if image.size != (width, height):
-        raise ValueError(f'照片尺寸 {image.size} 与 JSON 尺寸 {(width, height)} 不符。')
     if any(s.get('shape_type') == 'mask' for s in document['shapes']):
         warnings.append('输入包含旧版 Mask；导出会转换为可编辑的多边形。')
     if document.get('bone_optimizer'):

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / 'vendor')]
@@ -208,6 +209,28 @@ class LogicTests(unittest.TestCase):
             self.assertEqual(loaded.image.getpixel((0,0)),(0,0,255))
             optimized,_=export_document(optimize(prepare(loaded),0),root/'out/sample.json')
             self.assertEqual(optimized['imageData'],doc['imageData'])
+
+    def test_photo_above_pillow_default_is_loaded_at_original_size(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            Image.new('RGB', (64, 48), 'red').save(root / 'photo.png')
+            source = root / 'input.json'
+            doc = annotation([box('specimen', 10, 20, 25, 35), box('bone', 12, 22, 13, 23)]).document
+            source.write_text(json.dumps(doc), encoding='utf-8')
+            with patch.object(Image, 'MAX_IMAGE_PIXELS', 1000):
+                loaded = load_annotation(source)
+                self.assertEqual(Image.MAX_IMAGE_PIXELS, 1000)
+            result = optimize(prepare(loaded), 4, thin_gap_width=0)
+            self.assertEqual(loaded.image.size, (64, 48))
+            self.assertEqual(loaded.image.getpixel((63, 47)), (255, 0, 0))
+            self.assertEqual(result.mask[22, 12], 255)
+            self.assertEqual(result.mask[0, 0], 0)
+            self.assertEqual(result.report['small_regions_to_ignore']['bone']['pixels'], 4)
+            doc['imageWidth'] = 20000
+            doc['imageHeight'] = 20000
+            source.write_text(json.dumps(doc), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, '超过处理上限'):
+                load_annotation(source)
 
     def test_failed_write_leaves_no_partial_file(self):
         with tempfile.TemporaryDirectory() as temp:

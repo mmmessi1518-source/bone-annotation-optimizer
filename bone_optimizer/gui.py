@@ -9,7 +9,7 @@ import threading
 import time
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTimer, QSettings, QUrl
 from PyQt5.QtGui import QColor, QImage, QPixmap, QDesktopServices, QIcon
 from PyQt5.QtWidgets import (
@@ -27,6 +27,9 @@ from .launchers import find_labelme_launcher, labelme_command
 from .thin_gaps import DEFAULT_THIN_GAP_WIDTH, MAX_THIN_GAP_WIDTH
 
 DEFAULT_INPUT = Path.home()
+_PREVIEW_STRIP_ROWS = 256
+_PREVIEW_TILE_PIXEL_LIMIT = 20_000_000
+_MEMORY_ERROR = '可用内存不足，无法处理这张照片。请关闭占用内存较多的窗口后重试。'
 
 
 class Worker(QThread):
@@ -41,6 +44,8 @@ class Worker(QThread):
     def run(self):
         try:
             self.done.emit(self.operation(self.progress.emit))
+        except MemoryError:
+            self.failed.emit(_MEMORY_ERROR)
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -55,14 +60,23 @@ class Preview(QGraphicsView):
         self.setMinimumSize(360, 280)
         self.item = None
         self.image_key = None
+        self.minimum_scale = 0.03
 
     def show_image(self, pixels, key):
         pixels = np.ascontiguousarray(pixels)
         h, w, _ = pixels.shape
-        image = QImage(pixels.data, w, h, pixels.strides[0], QImage.Format_RGB888).copy()
-        self.scene().clear()
-        self.item = self.scene().addPixmap(QPixmap.fromImage(image))
-        self.scene().setSceneRect(self.item.boundingRect())
+        scene = self.scene()
+        scene.clear()
+        step = _PREVIEW_STRIP_ROWS if w * h > _PREVIEW_TILE_PIXEL_LIMIT else h
+        items = []
+        for y in range(0, h, step):
+            strip = pixels[y:y+step]
+            image = QImage(strip.data, w, len(strip), strip.strides[0], QImage.Format_RGB888).copy()
+            item = scene.addPixmap(QPixmap.fromImage(image))
+            item.setPos(0, y)
+            items.append(item)
+        self.item = items[0] if len(items) == 1 else scene.createItemGroup(items)
+        scene.setSceneRect(0, 0, w, h)
         if key != self.image_key:
             self.fit()
         self.image_key = key
@@ -70,41 +84,47 @@ class Preview(QGraphicsView):
     def fit(self):
         if self.item:
             self.fitInView(self.item, Qt.KeepAspectRatio)
+            self.minimum_scale = min(0.03, self.transform().m11())
 
     def wheelEvent(self, event):
         if not self.item:
             return
         factor = 1.22 if event.angleDelta().y() > 0 else 1/1.22
         scale = self.transform().m11() * factor
-        if 0.03 < scale < 16:
+        if self.minimum_scale <= scale < 16:
             self.scale(factor, factor)
 
 
 def render_preview(result, mode, layers, full_resolution=False):
-    image = result.prepared.annotation.image.copy()
-    if not full_resolution:
-        image.thumbnail((1800, 1400), Image.Resampling.LANCZOS)
-    rgb = np.asarray(image).copy()
-    if mode == '原始照片':
-        return rgb
-    if mode == '原始标注':
-        mask = result.prepared.original
-    else:
-        mask = result.mask
-    sampled = np.asarray(Image.fromarray(mask).resize(image.size, Image.Resampling.NEAREST))
-    if mode == '改动高亮':
-        # This includes inferred classes, filled gaps/conflicts, and tiny regions.
-        # Background outside the specimen is intentionally not highlighted.
-        changed = (result.mask != result.prepared.original) & result.prepared.specimen
-        selected = np.asarray(Image.fromarray(changed).resize(image.size, Image.Resampling.NEAREST))
-        rgb[selected] = (rgb[selected]*0.30 + np.array([255, 192, 20])*0.70).astype(np.uint8)
-    else:
-        colors = {**COLORS, 3: (159, 58, 185)}
-        for value, color in colors.items():
-            if value not in layers and value != 3:
-                continue
-            selected = sampled == value
-            rgb[selected] = (rgb[selected]*0.57 + np.array(color)*0.43).astype(np.uint8)
+    prepared = result.prepared
+    image = prepared.annotation.image
+    if not full_resolution and (image.width > 1800 or image.height > 1400):
+        image = ImageOps.contain(image, (1800, 1400), Image.Resampling.LANCZOS)
+
+    def sample(array):
+        if array.shape == (image.height, image.width):
+            return array
+        return np.asarray(Image.fromarray(array).resize(image.size, Image.Resampling.NEAREST))
+
+    sampled = sample(prepared.original if mode == '原始标注' else result.mask)
+    highlight = mode == '改动高亮'
+    if highlight:
+        original, specimen = sample(prepared.original), sample(prepared.specimen)
+    colors = {v: np.array(c)*0.43 for v, c in COLORS.items() if v in layers}
+    colors[3] = np.array((159, 58, 185))*0.43
+    rgb = np.empty((image.height, image.width, 3), dtype=np.uint8)
+    for y in range(0, image.height, _PREVIEW_STRIP_ROWS):
+        end = min(y + _PREVIEW_STRIP_ROWS, image.height)
+        strip = rgb[y:end]
+        strip[:] = np.asarray(image.crop((0, y, image.width, end)))
+        if highlight:
+            # Outside the specimen, background is intentionally not highlighted.
+            selected = (sampled[y:end] != original[y:end]) & specimen[y:end]
+            strip[selected] = strip[selected]*0.30 + np.array((255, 192, 20))*0.70
+        elif mode != '原始照片':
+            for value, color in colors.items():
+                selected = sampled[y:end] == value
+                strip[selected] = strip[selected]*0.57 + color
     return rgb
 
 
@@ -447,7 +467,6 @@ class MainWindow(QMainWindow):
         mode, threshold = self.mode.currentData(), self.threshold.value()
         thin_gap_width = self.thin_gap_width.value()
         image_root = Path(self.image_root.text()) if self.image_root.text().strip() else None
-        cached = self.prepared
         view = self.view_mode.currentText()
         full_resolution = self.full_resolution.isChecked()
         layers = [v for v, check in self.layers.items() if check.isChecked()]
@@ -456,9 +475,13 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self.show_error(f'无法读取原稿：{exc}')
             return
+        self.result = None
+        if getattr(self.prepared, '_signature', None) != signature:
+            self.prepared = None
+        cached = self.prepared
         def work(_):
             started = time.perf_counter()
-            if cached is not None and getattr(cached, '_signature', None) == signature:
+            if cached is not None:
                 prepared = cached
             else:
                 prepared = prepare(load_annotation(source, image_root), mode)
@@ -522,6 +545,9 @@ class MainWindow(QMainWindow):
             return
         threshold, mode, images = self.threshold.value(), self.mode.currentData(), self.image_root.text().strip() or None
         thin_gap_width = self.thin_gap_width.value()
+        # The preview pixmap stays visible. Release its large working arrays
+        # before loading a fresh source for export.
+        self.prepared = self.result = None
         def work(progress):
             records = []
             for index, (source, destination) in enumerate(jobs):
@@ -531,6 +557,8 @@ class MainWindow(QMainWindow):
                     path, report = process_file(source, destination, threshold, mode, images,
                                                 thin_gap_width=thin_gap_width)
                     record = {'ok': True, 'input': str(source), 'output': str(path), 'report': report}
+                except MemoryError:
+                    record = {'ok': False, 'input': str(source), 'error': _MEMORY_ERROR}
                 except Exception as exc:
                     record = {'ok': False, 'input': str(source), 'error': str(exc)}
                 records.append(record)
