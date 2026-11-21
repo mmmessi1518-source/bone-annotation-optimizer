@@ -52,6 +52,9 @@ def _find_contours(pixels):
 def _short_cut(tile, holes):
     """Prefer cuts that open several holes with few, short same-label seams."""
     bounds = np.array([cv2.boundingRect(hole) for hole in holes])
+    # Charge extra for each separate run, while avoiding a long cut solely
+    # to save one run. Scale the charge with the component, in pixel units.
+    run_cost = max(1, min(tile.shape)//16)
     best = None
     for axis, raster in enumerate((tile, tile.T)):
         starts = bounds[:, axis]
@@ -71,7 +74,9 @@ def _short_cut(tile, holes):
                 continue
             shared = (raster[:, cut - 1] != 0) & (raster[:, cut] != 0)
             runs = int(shared[0]) + int(np.count_nonzero(shared[1:] & ~shared[:-1]))
-            score = (runs/hits, int(shared.sum())/hits, abs(2*cut-raster.shape[1]), axis, cut)
+            length = int(np.count_nonzero(shared))
+            score = ((length + run_cost*runs)/hits, runs/hits,
+                     abs(2*cut-raster.shape[1]), axis, cut)
             if best is None or score < best:
                 best = score
     if best is None:
