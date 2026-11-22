@@ -22,7 +22,7 @@ from PyQt5.QtWidgets import (
 from . import __version__
 from .annotation_io import load_annotation, COLORS
 from .core import prepare, optimize, MODE_NAMES
-from .service import plan_files, export_training_mask, process_file
+from .service import plan_files, process_file
 from .launchers import find_labelme_launcher, labelme_command
 from .thin_gaps import DEFAULT_THIN_GAP_WIDTH, MAX_THIN_GAP_WIDTH
 
@@ -239,7 +239,7 @@ class MainWindow(QMainWindow):
         out_layout = QVBoxLayout(output)
         self.output = QLineEdit(str(self.settings.value('output', '')))
         self.output.setPlaceholderText('导入后选择优化版文件夹')
-        self.output.setToolTip('保留输入子目录；已有同名文件时另存 __2、__3，不覆盖。')
+        self.output.setToolTip('默认直接保存到所选目录；已有同名文件会自动递增编号。')
         self.output_button = QPushButton('选择优化版文件夹…')
         self.output_button.clicked.connect(self.choose_output)
         self.export_layout = QComboBox()
@@ -251,6 +251,16 @@ class MainWindow(QMainWindow):
         out_layout.addWidget(self.export_layout)
         out_layout.addWidget(self.output)
         out_layout.addWidget(self.output_button)
+        self.keep_folders = QCheckBox('保留输入子目录（批量整理）')
+        self.keep_folders.setChecked(self.settings.value('keep_folders', False, type=bool))
+        self.keep_folders.toggled.connect(lambda checked: self.settings.setValue('keep_folders', checked))
+        self.target_hint = QLabel()
+        self.target_hint.setWordWrap(True)
+        self.target_hint.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.keep_folders.toggled.connect(self.show_target)
+        self.output.textChanged.connect(self.show_target)
+        out_layout.addWidget(self.keep_folders)
+        out_layout.addWidget(self.target_hint)
         self.mask_button = QPushButton('从优化 JSON 生成训练 PNG…')
         self.mask_button.clicked.connect(self.choose_training_mask)
         out_layout.addWidget(self.mask_button)
@@ -300,7 +310,10 @@ class MainWindow(QMainWindow):
             check = QCheckBox(caption)
             check.setChecked(True)
             color = COLORS[value]
-            check.setStyleSheet(f'color: rgb{color}; font-weight: 600;')
+            swatch = QLabel()
+            swatch.setFixedSize(12, 12)
+            swatch.setStyleSheet(f'background: rgb{color}; border: 1px solid #808080;')
+            layer_row.addWidget(swatch)
             self.layers[value] = check
             layer_row.addWidget(check)
         layer_row.addStretch()
@@ -349,7 +362,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage('就绪 · 输出全部为 Polygon；照片分辨率保持不变')
         self.controls = [self.add_files_button, self.add_folder_button, self.file_list,
                          self.select_all, self.clear_button, self.mode, self.threshold, self.thin_gap_width,
-                         self.export_layout, self.output, self.output_button, self.mask_button, self.image_root, self.image_button,
+                         self.export_layout, self.output, self.output_button, self.keep_folders, self.mask_button, self.image_root, self.image_button,
                          self.view_mode, self.full_resolution, self.refresh_button, self.export_one, self.export_batch] + list(self.layers.values())
 
     def busy(self):
@@ -439,6 +452,7 @@ class MainWindow(QMainWindow):
         self.input_root = None
         self.prepared = self.result = None
         self.file_list.clear()
+        self.target_hint.clear()
         self.preview.scene().clear()
         self.preview.item = None
         self.preview.image_key = None
@@ -462,7 +476,22 @@ class MainWindow(QMainWindow):
             self.prepared = None
             self.preview_current()
 
+    def show_target(self, *_):
+        source = self.selected_source()
+        if not source or not self.output.text().strip():
+            self.target_hint.clear()
+            return
+        try:
+            path = plan_files([source], self.output.text().strip(),
+                              self.input_root if self.keep_folders.isChecked() else None)[0][1]
+        except (OSError, ValueError):
+            self.target_hint.setText('请输入有效的输出文件夹。')
+            return
+        self.target_hint.setText('当前文件将保存到 ' + str(path))
+        self.target_hint.setToolTip(str(path))
+
     def selection_changed(self, row):
+        self.show_target()
         if row >= 0:
             self.preview_current()
 
@@ -526,13 +555,11 @@ class MainWindow(QMainWindow):
         if not text:
             raise ValueError('请选择优化输出目录。')
         target = Path(text).resolve()
-        if self.input_root and (target == self.input_root or target.is_relative_to(self.input_root)):
-            raise ValueError('请把优化版文件夹放在手动原稿文件夹之外，避免下次批量导入时混入优化结果。')
         self.settings.setValue('output', text)
         self.settings.setValue('images', self.image_root.text())
         self.settings.setValue('threshold', self.threshold.value())
         self.settings.setValue('thin_gap_width', self.thin_gap_width.value())
-        return plan_files(sources, target, self.input_root)
+        return plan_files(sources, target, self.input_root if self.keep_folders.isChecked() else None)
 
     def export_current(self):
         source = self.selected_source()
@@ -592,6 +619,7 @@ class MainWindow(QMainWindow):
         good = [r for r in records if r['ok']]
         failures = len(records)-len(good)
         skipped = requested-len(records)
+        self.show_target()
         if good:
             self.last_output = Path(good[-1]['output'])
             self.open_button.setEnabled(True)
@@ -606,17 +634,13 @@ class MainWindow(QMainWindow):
                 self.details.appendPlainText('训练时按图形列表顺序填色，后面的类别覆盖前面的类别。')
 
     def choose_training_mask(self):
-        start = str(self.last_output or self.output.text())
-        source, _ = QFileDialog.getOpenFileName(self, '选择最后保存的优化 JSON', start, 'Labelme JSON (*.json)')
-        if not source:
-            return
-        directory = QFileDialog.getExistingDirectory(self, '选择训练 PNG 保存目录',
-                                                     str(self.settings.value('training_masks', Path(source).parent.as_posix())))
-        if directory:
-            self.settings.setValue('training_masks', directory)
-            image_root = self.image_root.text().strip() or None
-            self.run_work(lambda progress: export_training_mask(source, directory, image_root),
-                          lambda path: self.details.appendPlainText(f'已生成单通道训练掩膜：{path}'))
+        from .mask_dialog import MaskDialog
+
+        self.timer.stop()
+        self.prepared = self.result = None
+        dialog = MaskDialog(self, self.last_output)
+        dialog.exec_()
+        dialog.deleteLater()
 
     def open_labelme(self):
         if not self.last_output:

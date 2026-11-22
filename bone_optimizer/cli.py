@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--mode', choices=['auto', 'bone', 'none_bone', 'explicit'], default='auto')
     parser.add_argument('--layout', choices=['layered', 'independent'], default='layered',
                         help='分层训练多边形或逐类独立多边形，默认 layered')
+    parser.add_argument('--keep-folders', action='store_true', help='批量导出时保留输入子目录')
     parser.add_argument('--image-root', type=Path)
     parser.add_argument('--report', type=Path, help='可选汇总报告（不覆盖已有文件）')
     args = parser.parse_args()
@@ -36,7 +37,7 @@ def main():
     sources = sorted(root.rglob('*.json')) if root else [args.input]
     if not sources:
         parser.error('输入目录没有 JSON 文件')
-    jobs = plan_files(sources, args.output, root)
+    jobs = plan_files(sources, args.output, root if args.keep_folders else None)
     reports, failures = [], 0
     for source, target in jobs:
         try:

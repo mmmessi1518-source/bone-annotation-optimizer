@@ -15,7 +15,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 NAMES = {0: 'background', 1: 'bone', 2: 'none_bone', 255: 'ignore'}
-COLORS = {0: (180, 160, 50), 1: (224, 66, 73), 2: (40, 174, 100), 255: (70, 110, 240)}
+COLORS = {0: (0, 0, 0), 1: (0, 255, 0), 2: (255, 0, 0), 255: (255, 255, 255)}
 LABELS = set(NAMES.values()) | {'specimen'}
 MAX_PIXELS = 250_000_000
 MAX_IMAGE_SIDE = 32767
@@ -71,7 +71,7 @@ def _validate_size(width, height):
         )
 
 
-def _load_photo(source, expected_size, *, apply_orientation):
+def open_image_header(source):
     # Pillow has a process-wide header check. Raise it only for this open and
     # validate the actual header before loading any image pixels.
     with _IMAGE_OPEN_LOCK:
@@ -83,7 +83,11 @@ def _load_photo(source, expected_size, *, apply_orientation):
             raise ValueError(f'实际照片尺寸超过 {MAX_PIXELS:,} 像素处理上限。') from exc
         finally:
             Image.MAX_IMAGE_PIXELS = previous_limit
-    with original:
+    return original
+
+
+def _load_photo(source, expected_size, *, apply_orientation):
+    with open_image_header(source) as original:
         _validate_size(*original.size)
         orientation = original.getexif().get(274, 1) if apply_orientation else 1
         size = original.size[::-1] if orientation in (5, 6, 7, 8) else original.size

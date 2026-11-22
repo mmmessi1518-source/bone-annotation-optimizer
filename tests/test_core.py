@@ -18,7 +18,8 @@ from PIL import Image, ImageDraw
 from bone_optimizer.annotation_io import Annotation, load_annotation, region_from_shapes, write_new_json
 from bone_optimizer.core import prepare, optimize
 from bone_optimizer.vectorize import editable_polygons, make_shape, export_document
-from bone_optimizer.service import process_file, plan_files
+from bone_optimizer.service import process_file, plan_files, load_training_mask, save_training_mask
+from bone_optimizer.annotation_io import COLORS
 
 
 def box(label, x0, y0, x1, y1):
@@ -247,8 +248,37 @@ class LogicTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp).resolve()
             jobs=plan_files([root/'input/a/x.json',root/'input/b/x.json'],root/'out',root/'input')
-            self.assertEqual(jobs[0][1],root/'out/a/x.json')
-            with self.assertRaises(ValueError):plan_files([root/'a/x.json',root/'b/x.json'],root/'out')
+            self.assertEqual(jobs[0][1],root/'out/a/x_优化版.json')
+            flat = plan_files([root/'a/x.json',root/'b/x.json'],root/'out')
+            self.assertEqual([target.name for _, target in flat], ['x_优化版.json', 'x_优化版__2.json'])
+            self.assertEqual(plan_files([flat[0][1]],root/'other')[0][1].name, 'x_优化版.json')
+
+    def test_training_png_all_layouts_and_palettes_match_training_ids(self):
+        data = annotation([box('specimen', 3, 3, 60, 40), box('bone', 15, 10, 35, 26),
+                           box('ignore', 24, 20, 30, 25)])
+        expected = optimize(prepare(data), 0, thin_gap_width=0).mask
+        self.assertEqual(set(np.unique(expected)), {0, 1, 2, 255})
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            data.image.save(root/'photo.png')
+            source = root/'draft.json'
+            source.write_text(json.dumps(data.document))
+            for layout in ('layered', 'independent'):
+                saved, _ = process_file(source, root/(layout+'.json'), 0, thin_gap_width=0, layout=layout)
+                loaded, mask = load_training_mask(saved)
+                for colors in (None, COLORS, {**COLORS, 1: (243, 141, 39)}):
+                    path = save_training_mask(loaded, mask, root/'masks', colors=colors)
+                    with Image.open(path) as png:
+                        self.assertEqual(png.mode, 'P' if colors else 'L')
+                        np.testing.assert_array_equal(np.array(png), expected)
+                        if colors:
+                            for v, color in colors.items():
+                                self.assertEqual(tuple(png.getpalette()[3*v:3*v+3]), color)
+                saved.write_text(saved.read_text('utf8') + ' ', 'utf8')
+                with self.assertRaisesRegex(ValueError, '重新导入'):
+                    save_training_mask(loaded, mask, root/'stale')
+            self.assertEqual(len(list((root/'masks').glob('*.png'))), 6)
+            self.assertFalse(list((root/'stale').glob('*')))
 
     def test_exif_and_embedded_precedence(self):
         with tempfile.TemporaryDirectory() as temp:

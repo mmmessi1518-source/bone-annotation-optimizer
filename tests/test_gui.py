@@ -79,22 +79,43 @@ class GuiTests(unittest.TestCase):
         self.wait()
         self.window.export_checked()
         self.wait()
-        self.assertTrue((self.root/'优化版/sample.json').exists())
-        self.assertFalse((self.root/'优化版/invalid.json').exists())
+        self.assertTrue((self.root/'优化版/sample_优化版.json').exists())
+        self.assertFalse((self.root/'优化版/invalid_优化版.json').exists())
         self.assertIn('失败 1',self.window.summary.text())
-        saved = json.loads((self.root/'优化版/sample.json').read_text('utf-8'))
+        saved = json.loads((self.root/'优化版/sample_优化版.json').read_text('utf-8'))
         self.assertEqual(saved['bone_optimizer']['report']['thin_gap_width_original_pixels'], 2)
         self.assertTrue(self.window.open_button.isEnabled())
         self.assertEqual(saved['bone_optimizer']['report']['layout'], 'layered')
-        with patch('bone_optimizer.gui.QFileDialog.getOpenFileName',
-                   return_value=(str(self.root/'优化版/sample.json'), '')), patch(
-                'bone_optimizer.gui.QFileDialog.getExistingDirectory', return_value=str(self.root/'training')):
+        from bone_optimizer.mask_dialog import MaskDialog
+        with patch.object(MaskDialog, 'exec_', return_value=0) as opened:
+            self.window.last_output = None
             self.window.mask_button.click()
-            self.wait()
+            opened.assert_called_once()
+        dialog = MaskDialog(self.window, self.root/'优化版/sample_优化版.json')
+        def wait_dialog():
+            deadline = time.monotonic() + 10
+            while dialog.worker and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(.003)
+            self.assertIsNone(dialog.worker)
+        dialog.show()
+        wait_dialog()
+        self.assertIsNotNone(dialog.data, dialog.log.toPlainText())
+        dialog.mode.setCurrentIndex(1)
+        dialog.opacity.setValue(100)
+        dialog.encoding.setCurrentIndex(dialog.encoding.findData('P'))
+        dialog.inputs[2].setText('#345678')
+        dialog.apply_color(2)
+        self.app.processEvents()
+        with patch('bone_optimizer.mask_dialog.QFileDialog.getExistingDirectory', return_value=str(self.root/'training')):
+            dialog.save.click()
+            wait_dialog()
         with Image.open(self.root/'training/photo.png') as mask:
-            self.assertEqual(mask.mode, 'L')
+            self.assertEqual(mask.mode, 'P')
             self.assertEqual(mask.getpixel((11, 11)), 2)
+            self.assertEqual(mask.getpalette()[6:9], [52, 86, 120])
             self.assertEqual(mask.getpixel((0, 0)), 0)
+        dialog.close()
         self.assertEqual(self.source.read_text('utf-8')[0], '{')
 
     def test_frozen_launcher_does_not_execute_optimizer_as_python(self):
