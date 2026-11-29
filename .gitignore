@@ -17,6 +17,7 @@ releases/
 界面预览.png
 验收记录.md
 local/
+.workspace/
 data/
 *.json
 !tests/fixtures/*.json

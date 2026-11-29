@@ -1,8 +1,10 @@
 # Maintenance and repeated use
 
-The ONLY canonical source is this Codex outputs directory and its Git repository.
-Do not edit the E-drive installed copy. Build/deploy from committed source using
-scripts/build.ps1; keep installed applications as runtime artifacts.
+The only canonical source and Git repository is `E:\课题\软件\骨样标注优化工具-源码`.
+The installed application runs from `E:\课题\软件\骨样标注优化工具-程序`.
+Keep installed code unchanged. Build and deploy from committed source using
+`scripts/build.ps1`. When handing work between Codex and Antigravity, read
+`.workspace/HANDOFF.md` first if it exists.
 Before publishing, exclude local experiment screenshots, JSON, personal paths,
 credentials, vendor runtimes and build artifacts. Read docs/maintenance.md.
 

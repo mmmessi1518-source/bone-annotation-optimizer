@@ -74,4 +74,4 @@ GitHub Actions 的「Build Windows packages」可手动触发同一脚本，生�
 
 ## 维护
 
-用户指定的唯一源码是 Codex `outputs/骨样标注优化工具`；已安装副本只负责运行。修改版本号 `bone_optimizer/__init__.py`，更新 `CHANGELOG.md`，测试、提交、构建、安装验证后再发布。详见 [维护流程](docs/maintenance.md) 和 [使用说明](使用说明.md)。
+唯一源码仓为 `E:\课题\软件\骨样标注优化工具-源码`。正式安装运行目录为 `E:\课题\软件\骨样标注优化工具-程序`，代码修改统一在源码仓完成。修改版本号 `bone_optimizer/__init__.py`，更新 `CHANGELOG.md`，测试、提交、构建、安装验证后再发布。详见 [维护流程](docs/maintenance.md) 和 [使用说明](使用说明.md)。
